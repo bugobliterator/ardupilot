@@ -563,7 +563,7 @@ const AP_Param::GroupInfo AP_InertialSensor::var_info[] = {
 
     // @Param: _ENABLE_MASK
     // @DisplayName: IMU enable mask
-    // @Description: Bitmask of IMUs to enable. It can be used to prevent startup of specific detected IMUs
+    // @Description: Bitmask of IMUs to enable. It can be used to prevent startup of specific detected IMUs. On boards that number their IMU slots, bit N enables IMU slot N whichever part is fitted, and clearing it also stops later slots being probed. Extra IMUs probed after the numbered slots take the bits after them, and can start a part whose slot bit is cleared. On other boards bits follow the IMU probe order
     // @User: Advanced
     // @Bitmask: 0:FirstIMU,1:SecondIMU,2:ThirdIMU,3:FourthIMU,4:FifthIMU,5:SixthIMU,6:SeventhIMU
     AP_GROUPINFO("_ENABLE_MASK",  40, AP_InertialSensor, _enable_mask, 0x7F),
@@ -1161,17 +1161,28 @@ AP_InertialSensor::detect_backends(void)
     }
 #endif
 
+#if AP_SIM_INS_ENABLED
+    // simulated IMUs have no INSTANCE, so they start at bit 0
     uint8_t probe_count __attribute__((unused)) = 0;
+#else
+    // INSTANCE probes use their instance number as the INS_ENABLE_MASK bit;
+    // all other probes take the bits after those, in probe order
+    uint8_t probe_count __attribute__((unused)) = HAL_INS_INSTANCE_MASK_BITS;
+#endif
     uint8_t enable_mask __attribute__((unused)) = _enable_mask;
     uint8_t found_mask __attribute__((unused)) = 0;
 
     /*
       use ADD_BACKEND() macro to allow for INS_ENABLE_MASK for enabling/disabling INS backends
      */
-#define ADD_BACKEND(x) do { \
-        if (((1U<<probe_count)&enable_mask) && _add_backend(x)) { \
-            found_mask |= (1U<<probe_count); \
+#define ADD_BACKEND_MASK_BIT(x, bit) do { \
+        if (((1U<<(bit))&enable_mask) && _add_backend(x)) { \
+            found_mask |= (1U<<(bit)); \
         } \
+} while (0)
+
+#define ADD_BACKEND(x) do { \
+        ADD_BACKEND_MASK_BIT(x, probe_count); \
         probe_count++; \
 } while (0)
 
@@ -1182,7 +1193,7 @@ AP_InertialSensor::detect_backends(void)
 // (i.e. INSTANCE:0 IMUs are listed before INSTANCE:1 IMUs) and locally (i.e. IMUs
 // on the same bus are listed in order of detection precedence)
 
-#define ADD_BACKEND_INSTANCE(x, instance) if (instance == _backend_count) { ADD_BACKEND(x); }
+#define ADD_BACKEND_INSTANCE(x, instance) if (instance == _backend_count) { ADD_BACKEND_MASK_BIT(x, instance); }
 
 // Can be used by adding AUX:<devid> keyword in hwdef.
 // AUX:<devid> keyword is used to check for the presence of the sensor
