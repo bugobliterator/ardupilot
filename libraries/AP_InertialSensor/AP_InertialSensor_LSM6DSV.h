@@ -16,6 +16,7 @@
 
 #include <AP_HAL/AP_HAL.h>
 #include <AP_HAL/SPIDevice.h>
+#include <Filter/LowPassFilter.h>
 
 #include "AP_InertialSensor.h"
 #include "AP_InertialSensor_Backend.h"
@@ -125,6 +126,7 @@ private:
     uint8_t *_fifo_buffer;
     Vector3f _accel_high_g;
     Vector3f _high_g_offset;    // learned high-g minus low-g offset, sensor frame
+    LowPassFilterConstDtVector3f _high_g_filter;
     bool _have_accel_high_g = false;
     bool _high_g_enabled = false;
 };

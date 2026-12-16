@@ -547,6 +547,10 @@ bool AP_InertialSensor_LSM6DSV::configure_high_g_accel()
     const uint8_t ctrl1_xl_hg = LSM6DSK320X_XL_HG_REGOUT_EN |
                                 uint8_t(high_g_odr_code_for_rate(_backend_rate_hz) << 3) |
                                 LSM6DSK320X_XL_HG_FS_320G;
+    // the high-g ODR is 960 Hz at code 4 and doubles with each code; match the
+    // low-g LPF2 bandwidth of ODR/10 (LSM6DSV_ACCEL_LPF2_BW)
+    const float high_g_odr_hz = float(960U << (high_g_odr_code_for_rate(_backend_rate_hz) - LSM6DSK320X_XL_HG_ODR_960HZ));
+    _high_g_filter.set_cutoff_frequency(high_g_odr_hz, _backend_rate_hz * 0.1f);
     return write_register(LSM6DSK320X_REG_CTRL1_XL_HG, ctrl1_xl_hg, true) &&
            write_register(LSM6DSK320X_REG_COUNTER_BDR_REG1, LSM6DSK320X_XL_HG_BATCH_EN, true);
 }
@@ -725,19 +729,22 @@ bool AP_InertialSensor_LSM6DSV::consume_fifo_word(FifoFrame &frame, SampleFrame 
         if (sample.have_accel_high_g) {
             const float learn_rate = 1.0f / (LSM6DSK320X_OFFSET_LEARN_TIME_S * _backend_rate_hz);
             for (uint8_t i = 0; i < 3; i++) {
+                if (fabsf(sample.accel[i]) < LSM6DSK320X_OFFSET_LEARN_MSS) {
+                    // both channels are valid: track the high-g offset against the low-g reading
+                    _high_g_offset[i] += learn_rate * ((sample.accel[i] - sample.accel_high_g[i]) - _high_g_offset[i]);
+                }
                 if (fabsf(sample.accel_high_g[i]) > LSM6DSK320X_HIGH_G_SWITCH_MSS ||
                     fabsf(axes[i]) >= LSM6DSK320X_LOW_G_SWITCH_RAW) {
                     // a low-g axis near saturation takes the offset-corrected high-g reading
                     sample.accel[i] = sample.accel_high_g[i] + _high_g_offset[i];
-                } else if (fabsf(sample.accel[i]) < LSM6DSK320X_OFFSET_LEARN_MSS) {
-                    // both channels are valid: track the high-g offset against the low-g reading
-                    _high_g_offset[i] += learn_rate * ((sample.accel[i] - sample.accel_high_g[i]) - _high_g_offset[i]);
                 }
             }
         }
         break;
     case FifoTag::AccelHighG:
-        sample.accel_high_g = axes * LSM6DSK320X_ACCEL_HIGH_G_SCALE_320G;
+        // low-pass the high-g output like LPF2 filters the low-g output, so the
+        // two agree on vibration and switching between them adds no bias
+        sample.accel_high_g = _high_g_filter.apply(axes * LSM6DSK320X_ACCEL_HIGH_G_SCALE_320G);
         sample.have_accel_high_g = true;
         break;
     default:
