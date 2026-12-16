@@ -66,8 +66,6 @@ private:
     struct SampleFrame {
         Vector3f gyro;
         Vector3f accel;
-        Vector3f accel_high_g;
-        bool have_accel_high_g;
     };
 
     struct FifoFrame {
@@ -124,9 +122,10 @@ private:
     bool _fast_sampling = false;
     LSM6DSV_Type _lsm6dsv_type;
     uint8_t *_fifo_buffer;
-    Vector3f _accel_high_g;
-    Vector3f _high_g_offset;    // learned high-g minus low-g offset, sensor frame
+    Vector3f _accel_high_g;     // latest filtered high-g reading, sensor frame
+    Vector3f _high_g_offset;    // learned low-g minus high-g offset, sensor frame
     LowPassFilterConstDtVector3f _high_g_filter;
-    bool _have_accel_high_g = false;
-    bool _high_g_enabled = false;
+    float _low_g_clip_limit;
+    uint8_t _high_g_words_left; // low-g words _accel_high_g can still be used for
+    bool _high_g_enabled;
 };

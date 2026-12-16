@@ -129,7 +129,9 @@ namespace {
 #define LSM6DSK320X_XL_HG_ODR_7680HZ        0x07
 // 10.417 mg/LSB at the 320 g full-scale setting, so the output spans about ±341 g
 #define LSM6DSK320X_ACCEL_HIGH_G_SCALE_320G (GRAVITY_MSS * 0.010417f)
-#define LSM6DSK320X_ACCEL_HIGH_G_CLIP_LIMIT (340.0f * GRAVITY_MSS)
+#define LSM6DSK320X_ACCEL_HIGH_G_MAX_MSS    (342.0f * GRAVITY_MSS)
+// clips are counted on the raw reading, as the filter hides short ones
+#define LSM6DSK320X_HIGH_G_CLIP_RAW         (340.0f / 0.010417f)
 // the low-g output is filtered and never quite reaches full scale when the
 // sensor saturates, so switch per axis on the high-g reading, or on the
 // low-g reading being within 2% of full scale
@@ -138,6 +140,9 @@ namespace {
 // below this the low-g reading is trusted for learning the high-g offset
 #define LSM6DSK320X_OFFSET_LEARN_MSS        (8.0f * GRAVITY_MSS)
 #define LSM6DSK320X_OFFSET_LEARN_TIME_S     2.0f
+// low-g words a high-g word stays usable for. The high-g accel runs at 24/25
+// of the low-g rate, so at most two low-g words share one high-g word
+#define LSM6DSK320X_HIGH_G_MAX_AGE_WORDS    4U
 
 // ---- FIFO status registers (R) ----
 #define LSM6DSV_REG_FIFO_STATUS1            0x1B  // DIFF_FIFO [7:0]
@@ -315,7 +320,8 @@ void AP_InertialSensor_LSM6DSV::start()
         // high-performance or HAODR mode
         if (_lsm6dsv_type == LSM6DSV_Type::LSM6DSK320X && configure_high_g_accel()) {
             _high_g_enabled = true;
-            _clip_limit = LSM6DSK320X_ACCEL_HIGH_G_CLIP_LIMIT;
+            _low_g_clip_limit = _clip_limit;
+            _set_raw_sample_accel_multiplier(accel_instance, INT16_MAX / LSM6DSK320X_ACCEL_HIGH_G_MAX_MSS);
         }
     }
 
@@ -548,7 +554,9 @@ bool AP_InertialSensor_LSM6DSV::configure_high_g_accel()
                                 uint8_t(high_g_odr_code_for_rate(_backend_rate_hz) << 3) |
                                 LSM6DSK320X_XL_HG_FS_320G;
     // the high-g ODR is 960 Hz at code 4 and doubles with each code; match the
-    // low-g LPF2 bandwidth of ODR/10 (LSM6DSV_ACCEL_LPF2_BW)
+    // low-g LPF2 bandwidth of ODR/10
+    static_assert(LSM6DSV_ACCEL_LPF2_ENABLED && LSM6DSV_ACCEL_LPF2_BW == 0x20,
+                  "high-g filter cutoff must match the low-g LPF2 bandwidth");
     const float high_g_odr_hz = float(960U << (high_g_odr_code_for_rate(_backend_rate_hz) - LSM6DSK320X_XL_HG_ODR_960HZ));
     _high_g_filter.set_cutoff_frequency(high_g_odr_hz, _backend_rate_hz * 0.1f);
     return write_register(LSM6DSK320X_REG_CTRL1_XL_HG, ctrl1_xl_hg, true) &&
@@ -726,26 +734,44 @@ bool AP_InertialSensor_LSM6DSV::consume_fifo_word(FifoFrame &frame, SampleFrame 
         break;
     case FifoTag::AccelNC:
         sample.accel = axes * _accel_scale;
-        if (sample.have_accel_high_g) {
+        if (_high_g_words_left > 0) {
+            _high_g_words_left--;
             const float learn_rate = 1.0f / (LSM6DSK320X_OFFSET_LEARN_TIME_S * _backend_rate_hz);
             for (uint8_t i = 0; i < 3; i++) {
-                if (fabsf(sample.accel[i]) < LSM6DSK320X_OFFSET_LEARN_MSS) {
+                if (fabsf(sample.accel[i]) < LSM6DSK320X_OFFSET_LEARN_MSS &&
+                    fabsf(_accel_high_g[i]) < LSM6DSK320X_OFFSET_LEARN_MSS) {
                     // both channels are valid: track the high-g offset against the low-g reading
-                    _high_g_offset[i] += learn_rate * ((sample.accel[i] - sample.accel_high_g[i]) - _high_g_offset[i]);
+                    _high_g_offset[i] += learn_rate * ((sample.accel[i] - _accel_high_g[i]) - _high_g_offset[i]);
                 }
-                if (fabsf(sample.accel_high_g[i]) > LSM6DSK320X_HIGH_G_SWITCH_MSS ||
+                if (fabsf(_accel_high_g[i]) > LSM6DSK320X_HIGH_G_SWITCH_MSS ||
                     fabsf(axes[i]) >= LSM6DSK320X_LOW_G_SWITCH_RAW) {
                     // a low-g axis near saturation takes the offset-corrected high-g reading
-                    sample.accel[i] = sample.accel_high_g[i] + _high_g_offset[i];
+                    sample.accel[i] = _accel_high_g[i] + _high_g_offset[i];
                 }
             }
+            _clip_limit = LSM6DSK320X_ACCEL_HIGH_G_MAX_MSS;
+        } else if (_high_g_enabled) {
+            // the high-g words have stopped, so only the low-g range is left
+            _clip_limit = _low_g_clip_limit;
         }
         break;
     case FifoTag::AccelHighG:
+        if (!_high_g_enabled) {
+            break;
+        }
+        if (_high_g_words_left == 0) {
+            // first word, or the first after a gap
+            _high_g_filter.reset();
+        }
+        if (fabsf(axes.x) > LSM6DSK320X_HIGH_G_CLIP_RAW ||
+            fabsf(axes.y) > LSM6DSK320X_HIGH_G_CLIP_RAW ||
+            fabsf(axes.z) > LSM6DSK320X_HIGH_G_CLIP_RAW) {
+            increment_clip_count(accel_instance);
+        }
         // low-pass the high-g output like LPF2 filters the low-g output, so the
         // two agree on vibration and switching between them adds no bias
-        sample.accel_high_g = _high_g_filter.apply(axes * LSM6DSK320X_ACCEL_HIGH_G_SCALE_320G);
-        sample.have_accel_high_g = true;
+        _accel_high_g = _high_g_filter.apply(axes * LSM6DSK320X_ACCEL_HIGH_G_SCALE_320G);
+        _high_g_words_left = LSM6DSK320X_HIGH_G_MAX_AGE_WORDS;
         break;
     default:
         return false;
@@ -757,8 +783,6 @@ bool AP_InertialSensor_LSM6DSV::consume_fifo_word(FifoFrame &frame, SampleFrame 
 uint16_t AP_InertialSensor_LSM6DSV::drain_fifo(uint32_t now_us)
 {
     FifoFrame frame{};
-    frame.sample.accel_high_g = _accel_high_g;
-    frame.sample.have_accel_high_g = _have_accel_high_g;
 
     if (!read_fifo_status(frame, now_us)) {
         return 0;
@@ -796,9 +820,6 @@ uint16_t AP_InertialSensor_LSM6DSV::drain_fifo(uint32_t now_us)
             }
         }
     }
-
-    _accel_high_g = frame.sample.accel_high_g;
-    _have_accel_high_g = frame.sample.have_accel_high_g;
 
     if (samples_published > 0) {
         _dev->adjust_periodic_callback(periodic_handle, _backend_period_us);
