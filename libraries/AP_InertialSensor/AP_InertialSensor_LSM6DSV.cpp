@@ -31,6 +31,7 @@
 #include <AP_BoardConfig/AP_BoardConfig.h>
 #include <AP_HAL/utility/sparse-endian.h>
 #include <AP_Math/AP_Math.h>
+#include <AP_Logger/AP_Logger.h>
 
 extern const AP_HAL::HAL& hal;
 
@@ -123,6 +124,7 @@ namespace {
 #define LSM6DSK320X_REG_CTRL1_XL_HG         0x4E
 #define LSM6DSK320X_XL_HG_REGOUT_EN         (1U << 7)
 #define LSM6DSK320X_XL_HG_FS_320G           0x04
+#define LSM6DSK320X_XL_HG_FS_32G            0x00  // DEBUG: switch test only
 #define LSM6DSK320X_XL_HG_ODR_960HZ         0x04
 #define LSM6DSK320X_XL_HG_ODR_1920HZ        0x05
 #define LSM6DSK320X_XL_HG_ODR_3840HZ        0x06
@@ -321,7 +323,7 @@ void AP_InertialSensor_LSM6DSV::start()
         if (_lsm6dsv_type == LSM6DSV_Type::LSM6DSK320X && configure_high_g_accel()) {
             _high_g_enabled = true;
             _low_g_clip_limit = _clip_limit;
-            _set_raw_sample_accel_multiplier(accel_instance, INT16_MAX / LSM6DSK320X_ACCEL_HIGH_G_MAX_MSS);
+            _set_raw_sample_accel_multiplier(accel_instance, INT16_MAX / _debug_high_g_max_mss);
         }
     }
 
@@ -364,7 +366,7 @@ bool AP_InertialSensor_LSM6DSV::get_output_banner(char* banner, uint8_t banner_l
              chip_name,
              _fast_sampling ? "fast" : "normal",
              _backend_rate_hz * 0.001f,
-             _high_g_enabled ? " +320g" : "");
+             _high_g_enabled ? (_imu.hg_full_scale.get() == 32 ? " +32g" : " +320g") : "");
     return true;
 }
 
@@ -550,9 +552,14 @@ bool AP_InertialSensor_LSM6DSV::configure_primary_fifo()
 
 bool AP_InertialSensor_LSM6DSV::configure_high_g_accel()
 {
+    // DEBUG: INS_HG_FS = 32 runs the high-g accel at 32 g full scale
+    const bool fs32 = _imu.hg_full_scale.get() == 32;
+    _debug_high_g_scale = fs32 ? GRAVITY_MSS * 0.000976f : LSM6DSK320X_ACCEL_HIGH_G_SCALE_320G;
+    _debug_high_g_max_mss = fs32 ? 32.0f * GRAVITY_MSS : LSM6DSK320X_ACCEL_HIGH_G_MAX_MSS;
+    _debug_high_g_clip_raw = fs32 ? 31.0f / 0.000976f : LSM6DSK320X_HIGH_G_CLIP_RAW;
     const uint8_t ctrl1_xl_hg = LSM6DSK320X_XL_HG_REGOUT_EN |
                                 uint8_t(high_g_odr_code_for_rate(_backend_rate_hz) << 3) |
-                                LSM6DSK320X_XL_HG_FS_320G;
+                                (fs32 ? LSM6DSK320X_XL_HG_FS_32G : LSM6DSK320X_XL_HG_FS_320G);
     // the high-g ODR is 960 Hz at code 4 and doubles with each code; match the
     // low-g LPF2 bandwidth of ODR/10
     static_assert(LSM6DSV_ACCEL_LPF2_ENABLED && LSM6DSV_ACCEL_LPF2_BW == 0x20,
@@ -736,20 +743,47 @@ bool AP_InertialSensor_LSM6DSV::consume_fifo_word(FifoFrame &frame, SampleFrame 
         sample.accel = axes * _accel_scale;
         if (_high_g_words_left > 0) {
             _high_g_words_left--;
+            const Vector3f low_g = sample.accel;
             const float learn_rate = 1.0f / (LSM6DSK320X_OFFSET_LEARN_TIME_S * _backend_rate_hz);
+            // DEBUG: INS_HG_SW_G / INS_HG_TOGGLE switch-test overrides
+            const float switch_mss = is_positive(_imu.hg_switch_g.get()) ? _imu.hg_switch_g.get() * GRAVITY_MSS
+                                                                         : LSM6DSK320X_HIGH_G_SWITCH_MSS;
+            bool force_high_g = false;
+            if (_imu.hg_toggle_ms.get() > 0) {
+                const uint32_t period_samples = MAX(1U, uint32_t(_imu.hg_toggle_ms.get() * _backend_rate_hz / 1000U));
+                force_high_g = ((_debug_sample_count++ / period_samples) & 1U) != 0;
+            }
             for (uint8_t i = 0; i < 3; i++) {
                 if (fabsf(sample.accel[i]) < LSM6DSK320X_OFFSET_LEARN_MSS &&
                     fabsf(_accel_high_g[i]) < LSM6DSK320X_OFFSET_LEARN_MSS) {
                     // both channels are valid: track the high-g offset against the low-g reading
                     _high_g_offset[i] += learn_rate * ((sample.accel[i] - _accel_high_g[i]) - _high_g_offset[i]);
                 }
-                if (fabsf(_accel_high_g[i]) > LSM6DSK320X_HIGH_G_SWITCH_MSS ||
+                if (force_high_g || fabsf(_accel_high_g[i]) > switch_mss ||
                     fabsf(axes[i]) >= LSM6DSK320X_LOW_G_SWITCH_RAW) {
+                    // DEBUG: hold the offset from the switch onwards, as at the
+                    // shipping 14 g where learning has stopped by the time it switches
+                    if ((_debug_high_g_axes & (1U << i)) == 0) {
+                        _debug_high_g_axes |= 1U << i;
+                        _debug_held_offset[i] = _high_g_offset[i];
+                    }
                     // a low-g axis near saturation takes the offset-corrected high-g reading
-                    sample.accel[i] = _accel_high_g[i] + _high_g_offset[i];
+                    sample.accel[i] = _accel_high_g[i] + _debug_held_offset[i];
+                } else {
+                    _debug_high_g_axes &= ~(1U << i);
                 }
             }
-            _clip_limit = LSM6DSK320X_ACCEL_HIGH_G_MAX_MSS;
+            _clip_limit = _debug_high_g_max_mss;
+#if HAL_LOGGING_ENABLED
+            // DEBUG: every low-g/high-g pair, the learned and held offsets, sensor frame
+            AP::logger().WriteStreaming("LSMH", "TimeUS,I,U,LX,LY,LZ,HX,HY,HZ,OX,OY,OZ,AX,AY,AZ",
+                                        "QBBffffffffffff",
+                                        AP_HAL::micros64(), accel_instance, _debug_high_g_axes,
+                                        low_g.x, low_g.y, low_g.z,
+                                        _accel_high_g.x, _accel_high_g.y, _accel_high_g.z,
+                                        _high_g_offset.x, _high_g_offset.y, _high_g_offset.z,
+                                        _debug_held_offset.x, _debug_held_offset.y, _debug_held_offset.z);
+#endif
         } else if (_high_g_enabled) {
             // the high-g words have stopped, so only the low-g range is left
             _clip_limit = _low_g_clip_limit;
@@ -763,14 +797,14 @@ bool AP_InertialSensor_LSM6DSV::consume_fifo_word(FifoFrame &frame, SampleFrame 
             // first word, or the first after a gap
             _high_g_filter.reset();
         }
-        if (fabsf(axes.x) > LSM6DSK320X_HIGH_G_CLIP_RAW ||
-            fabsf(axes.y) > LSM6DSK320X_HIGH_G_CLIP_RAW ||
-            fabsf(axes.z) > LSM6DSK320X_HIGH_G_CLIP_RAW) {
+        if (fabsf(axes.x) > _debug_high_g_clip_raw ||
+            fabsf(axes.y) > _debug_high_g_clip_raw ||
+            fabsf(axes.z) > _debug_high_g_clip_raw) {
             increment_clip_count(accel_instance);
         }
         // low-pass the high-g output like LPF2 filters the low-g output, so the
         // two agree on vibration and switching between them adds no bias
-        _accel_high_g = _high_g_filter.apply(axes * LSM6DSK320X_ACCEL_HIGH_G_SCALE_320G);
+        _accel_high_g = _high_g_filter.apply(axes * _debug_high_g_scale);
         _high_g_words_left = LSM6DSK320X_HIGH_G_MAX_AGE_WORDS;
         break;
     default:

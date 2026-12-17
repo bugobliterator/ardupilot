@@ -844,6 +844,12 @@ private:
         PRE_AND_POST_FILTER = (1U<<3),
     };
     AP_UInt16 raw_logging_options;
+public:
+    // DEBUG: LSM6DSK320X switch-test parameters
+    AP_Float hg_switch_g;
+    AP_Int16 hg_toggle_ms;
+    AP_Int16 hg_full_scale;
+private:
     bool raw_logging_option_set(RAW_LOGGING_OPTION option) const {
         return (raw_logging_options.get() & int32_t(option)) != 0;
     }

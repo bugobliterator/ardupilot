@@ -701,6 +701,32 @@ const AP_Param::GroupInfo AP_InertialSensor::var_info[] = {
 
     // indexes 57 and 58 used by INS_HNTC3 and INS_HNTC4
 
+    // DEBUG: LSM6DSK320X switch-test parameters, not for merging
+
+    // @Param: _HG_SW_G
+    // @DisplayName: DEBUG LSM6DSK320X high-g switch threshold
+    // @Description: Per-axis acceleration above which the high-g output is used. 0 uses the default of 14 g.
+    // @Units: gravities
+    // @Range: 0 16
+    // @User: Advanced
+    AP_GROUPINFO("_HG_SW_G", 59, AP_InertialSensor, hg_switch_g, 0),
+
+    // @Param: _HG_TOGGLE
+    // @DisplayName: DEBUG LSM6DSK320X forced high-g toggle period
+    // @Description: Forces all axes to alternate between the low-g and high-g outputs with this period. 0 disables.
+    // @Units: ms
+    // @Range: 0 10000
+    // @User: Advanced
+    AP_GROUPINFO("_HG_TOGGLE", 60, AP_InertialSensor, hg_toggle_ms, 0),
+
+    // @Param: _HG_FS
+    // @DisplayName: DEBUG LSM6DSK320X high-g full scale
+    // @Description: High-g accel full scale in g
+    // @Values: 32:32 g,320:320 g
+    // @RebootRequired: True
+    // @User: Advanced
+    AP_GROUPINFO("_HG_FS", 61, AP_InertialSensor, hg_full_scale, 320),
+
     /*
       NOTE: parameter indexes have gaps above. When adding new
       parameters check for conflicts carefully

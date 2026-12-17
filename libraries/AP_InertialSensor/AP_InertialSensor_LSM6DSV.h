@@ -128,4 +128,11 @@ private:
     float _low_g_clip_limit;
     uint8_t _high_g_words_left; // low-g words _accel_high_g can still be used for
     bool _high_g_enabled;
+    // DEBUG: switch-test state
+    Vector3f _debug_held_offset;
+    float _debug_high_g_scale;
+    float _debug_high_g_max_mss;
+    float _debug_high_g_clip_raw;
+    uint32_t _debug_sample_count;
+    uint8_t _debug_high_g_axes;
 };
